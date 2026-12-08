@@ -63,6 +63,11 @@ class SpectralWaterDetector:
         self._ndwi_threshold = ndwi_threshold
         self._spectral_index = spectral_index
 
+    @property
+    def threshold(self) -> float:
+        """Minimum index value classified as water (the configured threshold)."""
+        return self._ndwi_threshold
+
     def detect(
         self,
         raster: GeoTiffRasterData,

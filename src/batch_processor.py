@@ -22,11 +22,13 @@ Public API:
 from __future__ import annotations
 
 import logging
+import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import Final
 
 import numpy as np
 from PIL import Image
@@ -41,10 +43,26 @@ from src.geotiff_raster_loader import GeoTiffRasterData, GeoTiffRasterLoader
 from src.image_loader import ImageLoader, ImagePair, find_image_pairs
 from src.sentinel2_band_resolver import Sentinel2BandResolver
 from src.spectral_detector import SpectralWaterDetector
+from src.spectral_index_comparison import (
+    SpectralIndexComparison,
+    compare_water_indices,
+    missing_comparison_bands,
+)
 from src.stretch import compute_shared_stretch
 from src.water_detection import WaterDetectionResult, WaterSegmentationStrategy
 
 logger = logging.getLogger(__name__)
+
+#: File names of the optional NDWI/MNDWI comparison maps in a pair's
+#: output directory, as (before, after).
+INDEX_COMPARISON_FILENAMES: Final[tuple[str, str]] = (
+    "before_index_comparison.tif",
+    "after_index_comparison.tif",
+)
+
+#: Suffix of the temporary files the comparison maps are written to
+#: before they are moved into place together.
+_PARTIAL_SUFFIX: Final[str] = ".partial.tif"
 
 
 class ProcessingStatus(StrEnum):
@@ -209,6 +227,7 @@ class BatchProcessor:
             geotiff_image_adapter: GeoTiffImageAdapter | None = None,
             sentinel2_band_resolver: Sentinel2BandResolver | None = None,
             multispectral_rgb_bands: tuple[int, int, int] = config.MULTISPECTRAL_RGB_BANDS,
+            export_index_comparison: bool = False,
     ) -> None:
         """Initialise the batch processor.
 
@@ -233,6 +252,13 @@ class BatchProcessor:
                 existing callers need no changes.
             compatibility_validator: Validates GeoTIFF pairs spatially;
                 default instance created when omitted.
+            export_index_comparison: Additionally write
+                ``before_index_comparison.tif`` and
+                ``after_index_comparison.tif`` -- the per-scene NDWI/MNDWI
+                agreement maps of
+                :func:`src.spectral_index_comparison.compare_water_indices`
+                -- for every spectral GeoTIFF pair whose rasters both
+                provide B03, B08 and B11. Off by default.
         """
         self._loader = loader
         self._detector = detector
@@ -255,6 +281,7 @@ class BatchProcessor:
                 sentinel2_band_resolver or Sentinel2BandResolver()
         )
         self._multispectral_rgb_bands = multispectral_rgb_bands
+        self._export_index_comparison = export_index_comparison
 
     def run(self) -> BatchResult:
         """Process all matching image pairs.
@@ -274,6 +301,13 @@ class BatchProcessor:
         pairs = find_image_pairs(self._before_dir, self._after_dir)
         total = len(pairs)
         logger.info("Batch started: %d image pair(s) to process", total)
+        if self._export_index_comparison and not isinstance(
+            self._detector, SpectralWaterDetector
+        ):
+            logger.warning(
+                "NDWI/MNDWI comparison maps were requested, but they require "
+                "spectral detection; none will be written in this run"
+            )
 
         records: list[FloodComparisonResult] = []
         for index, pair in enumerate(pairs, start=1):
@@ -354,11 +388,16 @@ class BatchProcessor:
 
         return before_raster, after_raster
 
-    def _load_detection_images(
+    def _load_detection_inputs(
         self,
         pair: ImagePair,
         is_geotiff: bool,
-    ) -> tuple[Image.Image, Image.Image]:
+    ) -> tuple[
+        Image.Image,
+        Image.Image,
+        GeoTiffRasterData | None,
+        GeoTiffRasterData | None,
+    ]:
         """Load both images of a pair for water detection.
 
         The pair -- not the single file -- is the unit of loading, because the
@@ -385,7 +424,11 @@ class BatchProcessor:
                 GeoTIFF pair by :meth:`_ensure_geospatial_compatibility`.
 
         Returns:
-            The before and after images, ready for detection.
+            The before and after images, ready for detection, followed by
+            the raw before and after rasters they were made from (``None``
+            for an ordinary image pair). The rasters are handed on so the
+            spectral detection and the optional index comparison reuse
+            them instead of reading the files again.
 
         Raises:
             GeoTiffPairError: If the two rasters resolve to different RGB band
@@ -396,6 +439,8 @@ class BatchProcessor:
             return (
                 self._loader.load(pair.before_path),
                 self._loader.load(pair.after_path),
+                None,
+                None,
             )
 
         before_raster, after_raster = self._load_detection_rasters(pair)
@@ -445,22 +490,129 @@ class BatchProcessor:
             stretch=stretch,
         )
 
-        return before_image, after_image
+        return before_image, after_image, before_raster, after_raster
 
     def _detect_water(
             self,
             image: Image.Image,
             path: Path,
+            raster: GeoTiffRasterData | None = None,
     ) -> WaterDetectionResult:
-        """Run water detection using the configured detection strategy."""
+        """Run water detection using the configured detection strategy.
+
+        Spectral detection works on the raw raster: ``raster`` when the
+        caller already loaded it, otherwise it is read from ``path``.
+        """
 
         if isinstance(self._detector, SpectralWaterDetector):
-            raster = self._geotiff_raster_loader.load(path)
+            if raster is None:
+                raster = self._geotiff_raster_loader.load(path)
             return self._detector.detect(raster)
 
         return self._detector.detect(image)
 
+    def _compute_index_comparisons(
+        self,
+        pair: ImagePair,
+        before_raster: GeoTiffRasterData | None,
+        after_raster: GeoTiffRasterData | None,
+        geo_metadata: GeoTiffMetadata | None,
+    ) -> tuple[SpectralIndexComparison, SpectralIndexComparison] | None:
+        """Compute the optional per-scene NDWI/MNDWI comparisons of a pair.
 
+        Both scenes are checked for B03, B08 and B11 *before* anything is
+        computed or written, so a pair yields either both comparison maps
+        or none. A missing band is not an error: the regular single-index
+        analysis of the pair continues, and the reason is logged.
+
+        Args:
+            pair: The pair being processed (for log messages).
+            before_raster: The already loaded pre-event raster.
+            after_raster: The already loaded post-event raster.
+            geo_metadata: The pair's metadata; ``None`` for a pair that is
+                not a georeferenced GeoTIFF pair.
+
+        Returns:
+            The before and after comparisons, or ``None`` if the option is
+            off or the pair is not suitable.
+        """
+        if not self._export_index_comparison:
+            return None
+        if not isinstance(self._detector, SpectralWaterDetector):
+            return None
+        if geo_metadata is None or before_raster is None or after_raster is None:
+            logger.warning(
+                "NDWI/MNDWI comparison maps skipped for pair %s: they require "
+                "a georeferenced GeoTIFF pair",
+                pair.name,
+            )
+            return None
+
+        reasons = [
+            f"the {side} image ({path}) lacks {', '.join(bands)}"
+            for side, path, raster in (
+                ("before", pair.before_path, before_raster),
+                ("after", pair.after_path, after_raster),
+            )
+            if (bands := missing_comparison_bands(raster))
+        ]
+        if reasons:
+            logger.warning(
+                "NDWI/MNDWI comparison maps skipped for pair %s: %s. "
+                "The comparison needs B03, B08 and B11 in both images",
+                pair.name,
+                "; ".join(reasons),
+            )
+            return None
+
+        threshold = self._detector.threshold
+        return (
+            compare_water_indices(
+                before_raster, ndwi_threshold=threshold, mndwi_threshold=threshold
+            ),
+            compare_water_indices(
+                after_raster, ndwi_threshold=threshold, mndwi_threshold=threshold
+            ),
+        )
+
+    def _remove_index_comparisons(self, out_dir: Path) -> None:
+        """Delete comparison maps (and leftovers) of an earlier run.
+
+        Called at the start of every pair, whether or not the option is
+        on, so a reused output directory only ever shows comparison maps
+        written by the current run.
+        """
+        for filename in INDEX_COMPARISON_FILENAMES:
+            final = out_dir / filename
+            final.unlink(missing_ok=True)
+            final.with_name(final.stem + _PARTIAL_SUFFIX).unlink(missing_ok=True)
+
+    def _export_index_comparisons(
+        self,
+        out_dir: Path,
+        comparisons: tuple[SpectralIndexComparison, SpectralIndexComparison],
+        geo_metadata: GeoTiffMetadata,
+    ) -> None:
+        """Write both comparison maps, or neither.
+
+        Each map is first written to a temporary file next to its target;
+        only after both writes succeeded are they moved into place. Any
+        failure removes what was written and re-raises, so the directory
+        never holds a single map without its partner.
+        """
+        finals = [out_dir / filename for filename in INDEX_COMPARISON_FILENAMES]
+        partials = [final.with_name(final.stem + _PARTIAL_SUFFIX) for final in finals]
+        try:
+            for comparison, partial in zip(comparisons, partials, strict=True):
+                geotiff_export.export_index_comparison_geotiff(
+                    comparison, geo_metadata, partial
+                )
+            for partial, final in zip(partials, finals, strict=True):
+                os.replace(partial, final)
+        except BaseException:
+            for path in (*partials, *finals):
+                path.unlink(missing_ok=True)
+            raise
 
     def _process_single(self, pair: ImagePair) -> FloodComparisonResult:
         """Process one pair inside its own failure boundary.
@@ -486,21 +638,26 @@ class BatchProcessor:
         """
         start = time.perf_counter()
         try:
+            self._remove_index_comparisons(self._output_dir / pair.stem)
             geo_metadata = self._ensure_geospatial_compatibility(pair)
             is_geotiff = geo_metadata is not None
 
-            before_image, after_image = self._load_detection_images(
-                pair,
-                is_geotiff,
-            )
+            (
+                before_image,
+                after_image,
+                before_raster,
+                after_raster,
+            ) = self._load_detection_inputs(pair, is_geotiff)
 
             before = self._detect_water(
                 before_image,
                 pair.before_path,
+                before_raster,
             )
             after = self._detect_water(
                 after_image,
                 pair.after_path,
+                after_raster,
             )
 
             valid_mask: np.ndarray | None = None
@@ -516,7 +673,12 @@ class BatchProcessor:
                 after.mask,
                 valid_mask=valid_mask,
             )
-            self._save_products(pair, before, after, comparison, geo_metadata)
+            index_comparisons = self._compute_index_comparisons(
+                pair, before_raster, after_raster, geo_metadata
+            )
+            self._save_products(
+                pair, before, after, comparison, geo_metadata, index_comparisons
+            )
         except Exception as error:
             elapsed = time.perf_counter() - start
             logger.exception("Processing failed for pair %s", pair.name)
@@ -624,12 +786,16 @@ class BatchProcessor:
         after: WaterDetectionResult,
         comparison: MaskComparison,
         geo_metadata: GeoTiffMetadata | None,
+        index_comparisons: (
+            tuple[SpectralIndexComparison, SpectralIndexComparison] | None
+        ) = None,
     ) -> None:
         """Write all products of one pair into its own output subdirectory.
 
         Layout (requirement of v0.4, ``new_flood_mask.tif`` added in v0.8,
         ``before_index.png``/``after_index.png`` added in v0.10,
-        ``before_index.tif``/``after_index.tif`` added in v0.10)::
+        ``before_index.tif``/``after_index.tif`` added in v0.10,
+        ``*_index_comparison.tif`` added in v0.10)::
 
             data/output/<pair-stem>/
                 before_mask.png     binary pre-event water mask
@@ -642,6 +808,13 @@ class BatchProcessor:
                 new_flood_mask.tif  georeferenced flood mask (GeoTIFF pairs only)
                 before_index.tif    georeferenced NDWI/MNDWI raster (GeoTIFF + spectral only)
                 after_index.tif     georeferenced NDWI/MNDWI raster (GeoTIFF + spectral only)
+                before_index_comparison.tif  NDWI vs. MNDWI agreement, pre-event
+                after_index_comparison.tif   NDWI vs. MNDWI agreement, post-event
+                                    (both optional: ``export_index_comparison``)
+
+        The two comparison maps each describe how NDWI and MNDWI agree
+        within *one* acquisition; the change between the acquisitions
+        stays in ``new_flood_mask.*``.
 
         Figures are saved with ``show=False``: opening dozens of blocking
         matplotlib windows would make batch mode unusable.
@@ -655,6 +828,9 @@ class BatchProcessor:
                 GeoTIFF pair (triggers the additional georeferenced
                 export below); ``None`` for an ordinary image pair,
                 which leaves the existing PNG-only workflow untouched.
+            index_comparisons: Before/after NDWI/MNDWI comparisons to
+                export as ``*_index_comparison.tif``; ``None`` writes no
+                comparison maps.
         """
         out_dir = self._output_dir / pair.stem
         new_flood_rgb = mask_generator.colorize_mask(comparison.new_water_mask)
@@ -714,3 +890,5 @@ class BatchProcessor:
                 geotiff_export.export_spectral_index_geotiff(
                     after.index_values, geo_metadata, out_dir / "after_index.tif"
                 )
+            if index_comparisons is not None:
+                self._export_index_comparisons(out_dir, index_comparisons, geo_metadata)

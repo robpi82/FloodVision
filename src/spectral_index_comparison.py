@@ -27,14 +27,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntEnum
+from typing import Final
 
 import numpy as np
 
 from src.geotiff_raster_loader import GeoTiffRasterData
+from src.sentinel2_bands import get_sentinel2_band_indices
 from src.spectral_band_extractor import get_spectral_band
 from src.spectral_detector import DEFAULT_SPECTRAL_THRESHOLD
 from src.spectral_indices import calculate_mndwi, calculate_ndwi
 from src.spectral_water_detection import ndwi_to_mask
+
+#: Bands :func:`compare_water_indices` reads from a raster.
+COMPARISON_BANDS: Final[tuple[str, ...]] = ("B03", "B08", "B11")
 
 
 class IndexAgreement(IntEnum):
@@ -89,6 +94,30 @@ class SpectralIndexComparison:
             agreement: int(np.count_nonzero(self.classes == agreement))
             for agreement in IndexAgreement
         }
+
+
+def missing_comparison_bands(raster: GeoTiffRasterData) -> tuple[str, ...]:
+    """Return the :data:`COMPARISON_BANDS` the raster does not provide.
+
+    Uses the same band-description lookup as :func:`compare_water_indices`,
+    so an empty result guarantees that the comparison can read its bands.
+
+    Args:
+        raster: A loaded Sentinel-2 GeoTIFF.
+
+    Returns:
+        The missing band codes in :data:`COMPARISON_BANDS` order; empty if
+        all are present.
+    """
+    missing: list[str] = []
+    for code in COMPARISON_BANDS:
+        try:
+            get_sentinel2_band_indices(
+                (code,), available_codes=raster.band_descriptions
+            )
+        except ValueError:
+            missing.append(code)
+    return tuple(missing)
 
 
 def compare_water_indices(
