@@ -7,11 +7,17 @@ dialog guesses each file's band code from its filename, and one click
 writes a combined, georeferenced GeoTIFF straight into the Before or
 After folder -- ready for a completely normal batch run, no further
 steps required anywhere else in the application.
+
+Alternatively the user selects an unpacked Sentinel-2 ``.SAFE`` product;
+:func:`src.sentinel2_safe_discovery.discover_safe_bands` then picks the
+required band files at the right resolution, and they replace the
+current selection in the same table.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from pathlib import Path
 
 from PySide6.QtWidgets import (
@@ -32,15 +38,67 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.exceptions import FloodVisionError
+from src.exceptions import FloodVisionError, Sentinel2SafeProductError
 from src.sentinel2_bands import SENTINEL2_BANDS
 from src.sentinel2_import import combine_sentinel2_bands_to_geotiff
+from src.sentinel2_safe_discovery import (
+    SAFE_BAND_SELECTION,
+    SafeBandDiscovery,
+    discover_safe_bands,
+)
 
 #: Known codes, longest first, so a code like "B8A" is tried before any
 #: shorter code that might otherwise match a prefix of it.
 _BAND_CODES_BY_LENGTH: tuple[str, ...] = tuple(
     sorted(SENTINEL2_BANDS, key=len, reverse=True)
 )
+
+#: What a combined GeoTIFF can be used for, and the bands each needs.
+_BAND_USES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("RGB", ("B02", "B03", "B04")),
+    ("NDWI", ("B03", "B08")),
+    ("MNDWI", ("B03", "B11")),
+)
+
+
+def describe_safe_discovery(
+    discovery: SafeBandDiscovery,
+    selection: Mapping[str, int] = SAFE_BAND_SELECTION,
+) -> str:
+    """Summarise a ``.SAFE`` discovery result for the user.
+
+    Names the product, the number of bands found and -- if bands are
+    missing -- which ones, at which resolution, and what that means for
+    RGB, NDWI and MNDWI. For a product lacking only B11 this reads e.g.
+    "... RGB and NDWI are available; MNDWI requires B11."
+
+    Args:
+        discovery: Result of :func:`discover_safe_bands`.
+        selection: The band selection the discovery used, for looking up
+            the expected resolution of missing bands.
+
+    Returns:
+        A one-paragraph, human-readable status message.
+    """
+    found = len(discovery.bands)
+    header = f"Loaded {found} band(s) from '{discovery.product_path.name}'."
+    if discovery.is_complete:
+        return f"{header} All required bands found: RGB, NDWI and MNDWI are available."
+
+    missing = ", ".join(f"{code} ({selection[code]} m)" for code in discovery.missing)
+    possible = [use for use, codes in _BAND_USES if discovery.has_bands(*codes)]
+    impossible = [
+        f"{use} requires "
+        + " and ".join(code for code in codes if code not in discovery.bands)
+        for use, codes in _BAND_USES
+        if not discovery.has_bands(*codes)
+    ]
+    parts = [header, f"Missing: {missing}."]
+    if possible:
+        verb = "is" if len(possible) == 1 else "are"
+        parts.append(f"{' and '.join(possible)} {verb} available;")
+    parts.append("; ".join(impossible) + ".")
+    return " ".join(parts)
 
 
 def guess_band_code(filename: str) -> str | None:
@@ -117,9 +175,16 @@ class Sentinel2ImportDialog(QDialog):
         add_files_button.clicked.connect(self._on_add_files)
         add_folder_button = QPushButton("Add folder...")
         add_folder_button.clicked.connect(self._on_add_folder)
+        self._safe_button = QPushButton("Select .SAFE product...")
+        self._safe_button.setToolTip(
+            "Select an unpacked Sentinel-2 Level-2A .SAFE folder; B02, B03, "
+            "B04 and B08 (10 m) and B11 (20 m) are picked automatically."
+        )
+        self._safe_button.clicked.connect(self._on_select_safe_product)
         remove_button = QPushButton("Remove selected")
         remove_button.clicked.connect(self._on_remove_selected)
         table_buttons = QHBoxLayout()
+        table_buttons.addWidget(self._safe_button)
         table_buttons.addWidget(add_files_button)
         table_buttons.addWidget(add_folder_button)
         table_buttons.addWidget(remove_button)
@@ -132,7 +197,8 @@ class Sentinel2ImportDialog(QDialog):
         files_box.setLayout(files_layout)
 
         self._status_label = QLabel(
-            "Add band files, then choose Before or After and Combine."
+            "Select a .SAFE product or add band files, then choose Before or "
+            "After and Combine."
         )
         self._status_label.setWordWrap(True)
 
@@ -226,14 +292,56 @@ class Sentinel2ImportDialog(QDialog):
                 )
             return False
 
+        self._append_band(code, SENTINEL2_BANDS[code].resolution_m, path)
+        return True
+
+    def _append_band(self, code: str, resolution_m: int, path: Path) -> None:
+        """Record a band file and show it as a new table row."""
         self._band_files[code] = path
         row = self._table.rowCount()
         self._table.insertRow(row)
         self._table.setItem(row, 0, QTableWidgetItem(code))
-        resolution = SENTINEL2_BANDS[code].resolution_m
-        self._table.setItem(row, 1, QTableWidgetItem(f"{resolution} m"))
+        self._table.setItem(row, 1, QTableWidgetItem(f"{resolution_m} m"))
         self._table.setItem(row, 2, QTableWidgetItem(str(path)))
-        return True
+
+    def _on_select_safe_product(self) -> None:
+        """Replace the band selection with the bands of a ``.SAFE`` product.
+
+        The current selection is kept untouched if the user cancels, if
+        the folder is not a valid unpacked product, or if it contains
+        none of the required bands; only a successful discovery clears
+        the table. Missing bands are explained in the status label.
+        """
+        folder = QFileDialog.getExistingDirectory(
+            self, "Select unpacked Sentinel-2 .SAFE product", self._before_dir
+        )
+        if not folder:
+            return
+
+        try:
+            discovery = discover_safe_bands(Path(folder))
+        except Sentinel2SafeProductError as error:
+            self._status_label.setText(f"{error} The previous selection was kept.")
+            return
+        except OSError as error:
+            self._status_label.setText(
+                f"Cannot read '{folder}': {error}. The previous selection was kept."
+            )
+            return
+
+        if not discovery.bands:
+            missing = ", ".join(discovery.missing)
+            self._status_label.setText(
+                f"No required band files found in '{discovery.product_path.name}' "
+                f"(missing: {missing}). The previous selection was kept."
+            )
+            return
+
+        self._band_files.clear()
+        self._table.setRowCount(0)
+        for band in discovery.bands.values():
+            self._append_band(band.code, band.resolution_m, band.path)
+        self._status_label.setText(describe_safe_discovery(discovery))
 
     def _on_remove_selected(self) -> None:
         selected_rows = sorted(
