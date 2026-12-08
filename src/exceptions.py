@@ -139,3 +139,28 @@ class Sentinel2BandStackError(FloodVisionError):
     def __init__(self, reason: str) -> None:
         self.reason = reason
         super().__init__(f"Cannot stack Sentinel-2 bands: {reason}")
+
+
+class Sentinel2SafeProductError(FloodVisionError):
+    """Raised when bands cannot be located in a Sentinel-2 ``.SAFE`` product.
+
+    Covers a selected folder that is not an unpacked ``.SAFE`` product
+    (missing, not a directory, no ``GRANULE`` folder), a product whose
+    granule cannot be determined unambiguously (several granules with
+    image data), and a band that matches more than one file. Each case
+    is fixable by the user by selecting a different folder, hence a
+    *domain* error under :class:`FloodVisionError`.
+
+    Bands that are simply absent from an otherwise valid product are
+    *not* an error: they are reported as missing in the discovery result
+    so the bands that were found stay usable.
+
+    Attributes:
+        product_path: The folder that was inspected.
+        reason: Human-readable rejection reason.
+    """
+
+    def __init__(self, product_path: Path, reason: str) -> None:
+        self.product_path = product_path
+        self.reason = reason
+        super().__init__(f"Invalid Sentinel-2 product '{product_path}': {reason}")
