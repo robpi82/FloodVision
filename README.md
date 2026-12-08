@@ -9,7 +9,7 @@
 ![Python](https://img.shields.io/badge/python-3.12-blue)
 ![PySide6](https://img.shields.io/badge/PySide6-6.11-green)
 ![OpenCV](https://img.shields.io/badge/OpenCV-4.x-pink)
-![Tests](https://img.shields.io/badge/tests-314%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-409%20passed-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-success)
 ![Status](https://img.shields.io/badge/status-active-brightgreen)
 
@@ -48,6 +48,7 @@ The current stable release v0.9.2 provides multispectral GeoTIFF processing, Sen
 * False-colour NDWI/MNDWI visualization
 * Georeferenced NDWI/MNDWI GeoTIFF export
 * Sentinel-2 band import dialog (individual files or a whole folder)
+* Automatic band selection from an unpacked Sentinel-2 Level-2A `.SAFE` product
 * Previous / Next image navigation
 * Zoom In
 * Zoom Out
@@ -82,9 +83,74 @@ For spectral-mode runs, a fifth **Spectral Index** preview tab shows the raw NDW
 
 For spectral-mode runs on GeoTIFF pairs specifically, the raw NDWI/MNDWI values are additionally exported as georeferenced `before_index.tif`/`after_index.tif` files -- single-band float32 rasters carrying the source CRS and affine transform, ready to open directly in QGIS or ArcGIS Pro for custom thresholding or overlay with other layers. Unlike the flood mask export, invalid pixels are written with a real NoData value (NaN) rather than a valid third class, since a missing index value is genuinely different from "not water".
 
-Real Sentinel-2 products ship each spectral band as its own file, often at different native resolutions (10 m for B02/B03/B04/B08, 20 m for B11). **File → Import Sentinel-2 Bands...** opens a dialog to select those individual files (or point at a whole folder and let it detect band codes automatically from filenames such as `T33UUP_20230615T101031_B03_10m.jp2`), then combines them -- resampling any 20 m band onto the finer 10 m grid -- into a single georeferenced GeoTIFF written directly into the Before or After folder, ready for a completely normal batch run.
+Real Sentinel-2 products ship each spectral band as its own file, often at different native resolutions (10 m for B02/B03/B04/B08, 20 m for B11). **File → Import Sentinel-2 Bands...** opens a dialog that combines such band files -- resampling any 20 m band onto the finer 10 m grid -- into a single georeferenced GeoTIFF written directly into the Before or After folder, ready for a completely normal batch run. The dialog offers two ways to fill its band table:
 
-This workflow has been verified end-to-end against real Copernicus Data Space Ecosystem Sentinel-2 L2A data (not just synthetic test fixtures): two full-resolution acquisitions of the same tile (10980 x 10980 px each) were imported, combined, and run through a complete spectral batch analysis, including the georeferenced index export, without any code changes.
+**Importing a whole `.SAFE` product**
+
+1. Open **File → Import Sentinel-2 Bands...**.
+2. Click **Select .SAFE product...**.
+3. Select the top-level folder of an unpacked Sentinel-2 Level-2A product, e.g. `S2B_MSIL2A_20230615T101559_N0509_R065_T32UPU_20230615T130246.SAFE` (not its `GRANULE` or `IMG_DATA` subfolder).
+4. The dialog lists the detected bands with band code, resolution and file path. Choose **Before** or **After**, enter an output file name and click **Combine**.
+
+FloodVision picks exactly one file per band from the product's single granule, at a fixed resolution: B02, B03, B04 and B08 from `IMG_DATA/R10m` (10 m) and B11 from `IMG_DATA/R20m` (20 m). Copies of the same band at other resolutions and non-band products in those folders (`TCI`, `SCL`, `AOT`, `WVP`) are ignored. The status line below the table reports the result:
+
+* complete product: `Loaded 5 band(s) from '<product>.SAFE'. All required bands found: RGB, NDWI and MNDWI are available.`
+* missing bands are listed with their resolution, together with what is still possible, e.g. `Missing: B11 (20 m). RGB and NDWI are available; MNDWI requires B11.` -- the bands that were found can still be combined into a GeoTIFF.
+
+A new product only replaces the current band selection once it has been read successfully. If the folder selection is cancelled, or the folder is not a valid unpacked product (no `GRANULE` folder, several granules, a band matching more than one file, none of the required bands), the previous selection is kept and the concrete reason is shown in the status line.
+
+**Adding band files manually**
+
+**Add band files...** selects individual band files, and **Add folder...** scans one folder and detects band codes automatically from filenames such as `T33UUP_20230615T101031_B03_10m.jp2`; **Remove selected** removes rows from the table. Both remain available alongside the `.SAFE` product selection, including after a product has been loaded.
+
+The manual workflow has been verified end-to-end against real Copernicus Data Space Ecosystem Sentinel-2 L2A data (not just synthetic test fixtures): two full-resolution acquisitions of the same tile (10980 x 10980 px each) were imported, combined, and run through a complete spectral batch analysis, including the georeferenced index export, without any code changes. The `.SAFE` product selection is covered by automated tests; a manual test with real `.SAFE` products is still pending.
+
+### NDWI / MNDWI Comparison Maps
+
+NDWI (Green/NIR, B03/B08) and MNDWI (Green/SWIR, B03/B11) do not always agree on what is water. FloodVision can compare both indices pixel by pixel for a single Sentinel-2 acquisition (`compare_water_indices()` in `src/spectral_index_comparison.py`). Each pixel gets exactly one of five results:
+
+| Value | Class | Meaning |
+|---|---|---|
+| 1 | `BOTH_WATER` | Both NDWI and MNDWI detect water |
+| 2 | `NDWI_ONLY_WATER` | Only NDWI detects water |
+| 3 | `MNDWI_ONLY_WATER` | Only MNDWI detects water |
+| 4 | `NO_WATER` | Neither index detects water |
+| 0 | `INVALID` | At least one index cannot be evaluated at this pixel (NoData, outside the valid-data mask, non-finite band value, or zero denominator) |
+
+Both indices use the existing threshold rule: a pixel is water only if the index value is strictly greater than the threshold (default 0.10). Invalid pixels are never counted as dry land or as a disagreement.
+
+Each comparison map describes **one** acquisition. The existing new-flood mask (`new_flood_mask.png`/`.tif`) is a different product: it compares the Before and After acquisitions with each other.
+
+**GeoTIFF export.** `export_index_comparison_geotiff()` in `src/geotiff_export.py` writes a comparison as a single-band `uint8` GeoTIFF with the CRS and affine transform of the source scene. The pixel values are the class values above, unchanged. Value `0` (`INVALID`) is the band's NoData value, so GIS software shows pixels without a valid comparison as absent, while all four real classes -- including "neither detects water" and the two disagreement classes -- remain valid raster values. The file carries its own legend, readable with Rasterio: the band description `NDWI/MNDWI water agreement class`, band tags `CLASS_<value>` (class name) and `CLASS_<value>_DESCRIPTION` (plain-language meaning), and dataset tags `NDWI_THRESHOLD` and `MNDWI_THRESHOLD`.
+
+**Batch output.** `BatchProcessor` accepts the option `export_index_comparison` (default `False`). When enabled for a spectral-mode run on a compatible GeoTIFF pair, each pair's output folder additionally receives:
+
+* `before_index_comparison.tif` -- NDWI/MNDWI agreement of the Before acquisition
+* `after_index_comparison.tif` -- NDWI/MNDWI agreement of the After acquisition
+
+Both maps use the spectral threshold configured on the `SpectralWaterDetector`, for NDWI and MNDWI alike. They need bands B03, B08 and B11 in **both** images. This is checked before anything is written: if a band is missing, no comparison map is written for that pair, the regular single-index analysis still completes, and the log names the image and the missing band(s), e.g. `NDWI/MNDWI comparison maps skipped for pair scene.tif: the after image (...) lacks B11.` In HSV mode no maps are written and a warning is logged at the start of the batch.
+
+The two maps are written as a pair: either both or neither. Comparison maps left over from an earlier run in the same output folder are removed at the start of each pair -- also when the option is off -- so the folder only ever contains maps from the current run.
+
+The option is not yet available in the desktop GUI; it is enabled through the batch entry point:
+
+```python
+from pathlib import Path
+
+from src.batch_processor import BatchProcessor
+from src.image_loader import ImageLoader
+from src.spectral_detector import SpectralWaterDetector
+
+processor = BatchProcessor(
+    loader=ImageLoader(),
+    detector=SpectralWaterDetector(ndwi_threshold=0.1),
+    before_dir=Path("data/before"),
+    after_dir=Path("data/after"),
+    output_dir=Path("data/output"),
+    export_index_comparison=True,
+)
+result = processor.run()
+```
 
 ### GeoTIFF & GIS Support
 
@@ -275,8 +341,13 @@ The panel is implemented as a dedicated PySide6 dock widget and automatically up
 * Combined multi-band Sentinel-2 GeoTIFF writer tests
 * Round-trip tests confirming the combined GeoTIFF is readable by the unmodified existing GeoTIFF loader and spectral detector
 * Sentinel-2 band file import dialog tests (band-code detection, folder scanning, combine success/failure paths)
+* Sentinel-2 `.SAFE` band discovery tests (resolution selection, missing bands, non-band files, invalid and ambiguous products)
+* GUI tests for the `.SAFE` product selection (complete product, missing B11, cancel and invalid product with a filled table, file paths passed to the GeoTIFF creation)
+* NDWI/MNDWI comparison tests (all five classes, invalid pixels, missing bands, threshold boundary, B08/B11 assignment)
+* NDWI/MNDWI comparison map GeoTIFF export tests (round trip, NoData, legend metadata, shape validation)
+* Batch integration tests for the optional comparison maps (separate Before/After classes, configured threshold, HSV mode, missing B11, repeated runs)
 * Full-resolution preview image allocation limit tests
-* Complete regression test suite with 314 passing tests
+* Complete regression test suite with 409 passing tests
 * End-to-end Sentinel-2 Before/After batch integration test
 * Productive spectral detector routing test
 * Georeferenced spectral flood mask export validation
@@ -355,10 +426,10 @@ Run the complete automated test suite:
 python -m pytest -v
 ```
 
-Latest verified stable baseline:
+Latest verified development state (v0.10.0):
 
 ```text
-314 passed, 53 warnings
+409 passed, 86 warnings
 ```
 
 ---
@@ -390,6 +461,7 @@ FloodVision
 │   │   ├── log_handler.py
 │   │   ├── main_window.py
 │   │   ├── navigator.py
+│   │   ├── sentinel2_import_dialog.py
 │   │   ├── settings_dialog.py
 │   │   ├── statistics_panel.py
 │   │   ├── summary_dialog.py
@@ -409,9 +481,13 @@ FloodVision
 │   ├── mask_generator.py
 │   ├── report_generator.py
 │   ├── sentinel2_band_resolver.py
+│   ├── sentinel2_band_stacker.py
 │   ├── sentinel2_bands.py
+│   ├── sentinel2_import.py
+│   ├── sentinel2_safe_discovery.py
 │   ├── spectral_band_extractor.py
 │   ├── spectral_detector.py
+│   ├── spectral_index_comparison.py
 │   ├── spectral_indices.py
 │   ├── spectral_water_detection.py
 │   ├── stretch.py
@@ -423,21 +499,33 @@ FloodVision
 │   ├── conftest.py
 │   ├── test_app_settings.py
 │   ├── test_batch_geotiff_integration.py
+│   ├── test_change_detection.py
 │   ├── test_geotiff_compatibility.py
 │   ├── test_geotiff_export.py
 │   ├── test_geotiff_image_adapter.py
 │   ├── test_geotiff_info_panel.py
 │   ├── test_geotiff_loader.py
 │   ├── test_geotiff_raster_loader.py
+│   ├── test_image_view.py
+│   ├── test_index_comparison_batch_integration.py
+│   ├── test_index_comparison_export.py
 │   ├── test_multispectral_config.py
 │   ├── test_sentinel2_band_resolver.py
+│   ├── test_sentinel2_band_stacker.py
 │   ├── test_sentinel2_bands.py
+│   ├── test_sentinel2_import.py
+│   ├── test_sentinel2_import_dialog.py
+│   ├── test_sentinel2_safe_discovery.py
+│   ├── test_settings_dialog.py
 │   ├── test_spectral_band_extractor.py
 │   ├── test_spectral_batch_integration.py
 │   ├── test_spectral_detector.py
+│   ├── test_spectral_index_comparison.py
 │   ├── test_spectral_indices.py
 │   ├── test_spectral_water_detection.py
-│   └── test_stretch.py
+│   ├── test_stretch.py
+│   ├── test_visualization.py
+│   └── test_worker.py
 │
 ├── gui_main.py
 ├── main.py
@@ -517,16 +605,17 @@ Current development focus:
 * Spectral flood visualizations - done
 * NDWI and MNDWI result layers - done
 * GIS-ready spectral analysis outputs - done
-* Multi-index flood classification
+* Multi-index flood classification - partially done: pixel-wise NDWI/MNDWI comparison of a single acquisition (five classes), georeferenced export of the comparison classes, and optional Before/After comparison maps in batch processing (`export_index_comparison`) are implemented; a combined Before/After multi-index flood classification is still open
 * Individual Sentinel-2 band file loading, resolution checking and 10 m/20 m band stacking - done (backend)
 * Combined multi-band GeoTIFF writer for individually-supplied Sentinel-2 band files, producing a normal file droppable into `data/before`/`data/after` - done (backend)
 * GUI dialog to select individual Sentinel-2 band files or a folder and combine them into a Before/After GeoTIFF - done
 * Verified end-to-end against real Copernicus Data Space Ecosystem Sentinel-2 L2A data (full-resolution 10980 x 10980 px tiles), not just synthetic test fixtures - done
 * Fixed: full-resolution preview images (Before/After/Overlay/New Flood Mask/Spectral Index) silently failing to display for real-world tile sizes, due to Qt's default 256 MB decoded-image allocation limit - done
-* Sentinel-2 Level-2A `.SAFE` folder auto-discovery (detecting resolution subfolders and required bands automatically)
+* Sentinel-2 Level-2A `.SAFE` folder auto-discovery (detecting resolution subfolders and required bands automatically), selectable via **Select .SAFE product...** in the import dialog - done (manual test with real `.SAFE` products pending)
+* GUI option for the NDWI/MNDWI comparison maps
 * Multi-temporal flood monitoring
 
-The desktop application now offers user-selectable HSV and Sentinel-2 spectral analysis, including a choice between the NDWI and MNDWI spectral indices, a configurable classification threshold, a false-colour visualization of the raw index raster, a georeferenced GeoTIFF export of that raster, and a Sentinel-2 band import dialog, all verified against real Copernicus data end-to-end; the remaining v0.10.0 work is teaching that same import workflow to auto-discover the band files from a `.SAFE` product's folder structure automatically, rather than requiring manual per-resolution selection.
+The desktop application now offers user-selectable HSV and Sentinel-2 spectral analysis, including a choice between the NDWI and MNDWI spectral indices, a configurable classification threshold, a false-colour visualization of the raw index raster, a georeferenced GeoTIFF export of that raster, and a Sentinel-2 band import dialog verified against real Copernicus data end-to-end. The import dialog can now also pick the required bands automatically from an unpacked `.SAFE` product, and the batch processing can optionally write georeferenced NDWI/MNDWI comparison maps for the Before and After acquisitions. Remaining v0.10.0 work: a GUI option for the comparison maps, a manual test of the `.SAFE` import with real products, a combined Before/After multi-index flood classification, and multi-temporal flood monitoring.
 
 ---
 
@@ -613,8 +702,9 @@ Planned development:
 * GUI dialog to select individual Sentinel-2 band files or a folder and combine them into a Before/After GeoTIFF - done
 * Verified end-to-end against real Copernicus Data Space Ecosystem Sentinel-2 L2A data - done
 * Fixed: full-resolution preview images not displaying due to Qt's default decoded-image allocation limit - done
-* Sentinel-2 Level-2A `.SAFE` folder auto-discovery
-* Multi-index flood classification
+* Sentinel-2 Level-2A `.SAFE` folder auto-discovery - done (manual test with real `.SAFE` products pending)
+* Multi-index flood classification - partially done: per-acquisition NDWI/MNDWI comparison, its georeferenced export and optional Before/After comparison maps in batch processing; combined Before/After multi-index classification still open
+* GUI option for the NDWI/MNDWI comparison maps
 * Multi-temporal flood monitoring
 
 ### Version 0.11.0

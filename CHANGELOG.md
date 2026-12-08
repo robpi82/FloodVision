@@ -62,11 +62,24 @@ All notable changes to this project will be documented in this file.
 - Best-effort Sentinel-2 band-code detection from filenames (case-insensitive, e.g. `T33UUP_20230615T101031_B03_10m.jp2` → `B03`), with explicit warnings for unrecognised files when hand-picked, and silent skipping of irrelevant files (metadata, thumbnails) during a folder scan
 - Combine failures (mismatched CRS, missing files) are shown inline in the dialog rather than crashing the application
 - Automated tests for band-code detection, adding/removing files, folder scanning, and both the success and failure paths of combining (`tests/test_sentinel2_import_dialog.py`, new)
+- `src/sentinel2_safe_discovery.py`: `discover_safe_bands()` locates the band files FloodVision needs inside an unpacked Sentinel-2 Level-2A `.SAFE` product -- B02, B03, B04 and B08 from `IMG_DATA/R10m`, B11 from `IMG_DATA/R20m` -- using only the folder structure and filenames; other resolutions and non-band products (`TCI`, `SCL`, `AOT`, `WVP`) are ignored, and missing bands are reported instead of raised
+- `Sentinel2SafeProductError` for products that cannot be used: missing or non-folder path, no `GRANULE` folder, several granules, or a band matching more than one file
+- **Select .SAFE product...** in the Sentinel-2 import dialog: fills the existing band table with the discovered bands (code, resolution, path), explains missing bands (e.g. `Missing: B11 (20 m). RGB and NDWI are available; MNDWI requires B11.`), and replaces the previous selection only after a product was read successfully -- on cancel or an invalid product the previous selection is kept and the concrete error is shown; the manual band import is unchanged
+- `src/spectral_index_comparison.py`: `compare_water_indices()` compares NDWI (B03/B08) and MNDWI (B03/B11) pixel by pixel for one acquisition, using the existing index calculations and threshold rule; each pixel becomes one `IndexAgreement` class -- `BOTH_WATER` (1), `NDWI_ONLY_WATER` (2), `MNDWI_ONLY_WATER` (3), `NO_WATER` (4) or `INVALID` (0, at least one index not evaluable) -- and invalid pixels are never counted as dry land or as a disagreement
+- `export_index_comparison_geotiff()` in `src/geotiff_export.py`: georeferenced single-band `uint8` GeoTIFF of the comparison classes with the source CRS and affine transform, `INVALID` (0) as NoData, a band description, and the class legend (`CLASS_<value>`, `CLASS_<value>_DESCRIPTION`) plus both thresholds stored as GeoTIFF tags
+- Optional `export_index_comparison` setting on `BatchProcessor` (default off): for spectral-mode runs on GeoTIFF pairs, writes `before_index_comparison.tif` and `after_index_comparison.tif` per pair with the configured spectral threshold; B03, B08 and B11 are checked in both images first, a missing band skips both maps with a log message naming the image and band while the regular analysis completes, the two maps are written together or not at all, and maps from earlier runs in the same output folder are removed
+- `threshold` property on `SpectralWaterDetector` and `missing_comparison_bands()` in `src/spectral_index_comparison.py`
+- Automated tests for `.SAFE` band discovery (`tests/test_sentinel2_safe_discovery.py`, new), the `.SAFE` product selection in the import dialog (`tests/test_sentinel2_import_dialog.py`), the NDWI/MNDWI comparison (`tests/test_spectral_index_comparison.py`, new), the comparison map export (`tests/test_index_comparison_export.py`, new) and the optional batch output (`tests/test_index_comparison_batch_integration.py`, new)
+
+### Changed
+
+- Spectral-mode batch runs on GeoTIFF pairs now reuse the rasters loaded for the pair instead of reading each file a second time for water detection
 
 ### Verified
 
 - The complete Sentinel-2 workflow (band import, resampling, spectral detection, false-colour visualization, georeferenced index export) confirmed end-to-end against real Copernicus Data Space Ecosystem Sentinel-2 L2A data, not just synthetic test fixtures: two full-resolution acquisitions (10980 x 10980 px each) of the same tile, imported via the new GUI dialog and run through a complete batch analysis without any code changes
 - Along the way, confirmed the import dialog's band-code detection and per-band resampling work correctly against real ESA filenames and native JPEG2000 (`.jp2`) band files, not only the GeoTIFF fixtures used in automated tests
+- The new `.SAFE` product selection is covered by automated tests; a manual test with real `.SAFE` products is still pending
 
 ### Fixed
 
@@ -75,7 +88,7 @@ All notable changes to this project will be documented in this file.
 
 ### Improved
 
-- Expanded the complete regression test suite to 314 passing tests
+- Expanded the complete regression test suite to 409 passing tests
 
 ---
 
